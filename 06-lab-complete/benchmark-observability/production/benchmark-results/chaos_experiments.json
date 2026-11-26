@@ -1,0 +1,159 @@
+[
+  {
+    "exp": "baseline",
+    "change": "none",
+    "alert": null,
+    "s_to_pending": null,
+    "s_to_firing": null,
+    "snapshot": {
+      "error_rate": 0.0088,
+      "p95_ms": 292.3927,
+      "p99_ms": 1817.6786,
+      "avg_ms": 229.6908,
+      "rps": 18.5636,
+      "cost_usd_per_h": 2.4467,
+      "tokens_in_per_s": 1449.5455,
+      "tokens_out_per_s": 768.6182,
+      "retrieval_hit_ratio": 1.0,
+      "llm_p95_ms": 197.7033,
+      "instances_up": 2.0
+    },
+    "alerts_now": [
+      "LLMCostBurnRateHigh=firing"
+    ],
+    "note": "",
+    "at": "2026-11-27T00:03:46"
+  },
+  {
+    "exp": "A",
+    "change": "MOCK_ERROR_RATE=0.2",
+    "alert": "AgentHighErrorRate",
+    "s_to_pending": 25,
+    "s_to_firing": 85,
+    "snapshot": {
+      "error_rate": 0.173,
+      "p95_ms": 289.4982,
+      "p99_ms": 1709.4444,
+      "avg_ms": 204.4861,
+      "rps": 19.0182,
+      "cost_usd_per_h": 2.216,
+      "tokens_in_per_s": 1229.4545,
+      "tokens_out_per_s": 649.4,
+      "retrieval_hit_ratio": 1.0,
+      "llm_p95_ms": 197.0189,
+      "instances_up": 2.0
+    },
+    "alerts_now": [
+      "AgentHighErrorRate=firing",
+      "LLMCostBurnRateHigh=firing"
+    ],
+    "note": "",
+    "at": "2026-11-27T00:05:14"
+  },
+  {
+    "exp": "D",
+    "change": "docker pause agent-1",
+    "alert": "AgentInstanceDown",
+    "s_to_pending": 15,
+    "s_to_firing": 45,
+    "snapshot": {
+      "error_rate": 0.1888,
+      "p95_ms": 293.1655,
+      "p99_ms": 1754.2337,
+      "avg_ms": 213.6667,
+      "rps": 13.3158,
+      "cost_usd_per_h": 2.0135,
+      "tokens_in_per_s": 844.0026,
+      "tokens_out_per_s": 444.6603,
+      "retrieval_hit_ratio": 1.0,
+      "llm_p95_ms": 197.4438,
+      "instances_up": 1.0
+    },
+    "alerts_now": [
+      "LLMCostBurnRateHigh=firing",
+      "AgentHighErrorRate=firing",
+      "AgentInstanceDown@172.20.0.7:8000=firing"
+    ],
+    "note": "chạy khi A vẫn đang firing → chụp trang Alerts",
+    "at": "2026-11-27T00:06:05"
+  },
+  {
+    "exp": "A-revert",
+    "s_to_resolve": 55
+  },
+  {
+    "exp": "B",
+    "change": "MOCK_SLOW_RATE=0.3",
+    "alert": "AgentHighLatencyP95",
+    "s_to_pending": 20,
+    "s_to_firing": 140,
+    "snapshot": {
+      "error_rate": 0.0072,
+      "p95_ms": 1917.0319,
+      "p99_ms": 1983.4064,
+      "avg_ms": 642.6129,
+      "rps": 15.1455,
+      "cost_usd_per_h": 1.8792,
+      "tokens_in_per_s": 1182.9818,
+      "tokens_out_per_s": 626.0545,
+      "retrieval_hit_ratio": 1.0,
+      "llm_p95_ms": 1917.6295,
+      "instances_up": 2.0
+    },
+    "alerts_now": [
+      "AgentHighLatencyP95=firing"
+    ],
+    "note": "",
+    "at": "2026-11-27T00:10:28"
+  },
+  {
+    "exp": "C",
+    "change": "LLM_MODEL=mock-llm-large",
+    "alert": "LLMCostBurnRateHigh",
+    "s_to_pending": null,
+    "s_to_firing": null,
+    "snapshot": {
+      "error_rate": 0.0135,
+      "p95_ms": 662.9032,
+      "p99_ms": 1817.8947,
+      "avg_ms": 469.0567,
+      "rps": 16.2182,
+      "cost_usd_per_h": 17.1144,
+      "tokens_in_per_s": 1256.5273,
+      "tokens_out_per_s": 663.3818,
+      "retrieval_hit_ratio": 1.0,
+      "llm_p95_ms": 494.6449,
+      "instances_up": 2.0
+    },
+    "alerts_now": [
+      "LLMCostBurnRateHigh=firing"
+    ],
+    "note": "cost/h trước khi đổi = 1.9168, p95 trước = 295.5249",
+    "at": "2026-11-27T00:14:05"
+  },
+  {
+    "exp": "E",
+    "change": "AGENT_VERSION=v1",
+    "alert": null,
+    "s_to_pending": null,
+    "s_to_firing": null,
+    "snapshot": {
+      "error_rate": 0.0078,
+      "p95_ms": 199.1701,
+      "p99_ms": 1845.303,
+      "avg_ms": 207.7636,
+      "rps": 18.5636,
+      "cost_usd_per_h": 7.5574,
+      "tokens_in_per_s": 673.8182,
+      "tokens_out_per_s": 365.5091,
+      "retrieval_hit_ratio": null,
+      "llm_p95_ms": 198.199,
+      "instances_up": 2.0
+    },
+    "alerts_now": [
+      "LLMCostBurnRateHigh=firing"
+    ],
+    "note": "alert mới firing trong 180s (ngoài cost): không có; trước khi đổi: {'error_rate': 0.0103, 'p95_ms': 294.8301, 'p99_ms': 1850.007, 'avg_ms': 238.9172, 'rps': 15.4784, 'cost_usd_per_h': 17.1218, 'tokens_in_per_s': 1204.0509, 'tokens_out_per_s': 638.0665, 'retrieval_hit_ratio': 1.0, 'llm_p95_ms': 198.317, 'instances_up': 2.0}",
+    "at": "2026-11-27T00:18:10"
+  }
+]
