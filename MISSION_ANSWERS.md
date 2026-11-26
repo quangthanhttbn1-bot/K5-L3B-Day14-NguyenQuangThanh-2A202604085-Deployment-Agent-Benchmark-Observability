@@ -925,6 +925,50 @@ GET /ask                 → 405 Method Not Allowed
 
 ---
 
+## Part 7: Benchmark & Observability (CP7, Bước 1)
+
+Số liệu load test và eval (Exercise 7.2, 7.3) nằm trong [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md), mục 1–3, kèm JSON trong `06-lab-complete/benchmark-observability/develop/reports/`. Phần dưới là Exercise 7.1.
+
+### Exercise 7.1: Đọc metrics của agent
+
+Gọi `POST /ask` trên v2 (cổng 8002) với câu "Prometheus thu thập metrics như thế nào?" rồi `curl -s localhost:8002/metrics | grep -v "^#"`:
+
+```text
+http_requests_total{method="POST",route="/ask",status="200"} 1.0
+agent_in_flight_requests 0.0
+http_request_duration_seconds_bucket{le="0.2",method="POST",route="/ask"} 2.0
+http_request_duration_seconds_bucket{le="+Inf",method="POST",route="/ask"} 2.0
+llm_tokens_total{model="mock-llm-small",type="input"} 91.0
+llm_tokens_total{model="mock-llm-small",type="output"} 55.0
+llm_cost_usd_total{model="mock-llm-small"} 4.6649999999999996e-05
+agent_question_length_chars_bucket{le="50.0"} 1.0
+agent_question_length_chars_count 1.0
+agent_question_length_chars_sum 40.0
+agent_info{model="mock-llm-small",version="v2"} 1.0
+```
+
+**1. Ví dụ cho mỗi loại metric:**
+
+| Loại | Ví dụ | Đặc điểm |
+|------|-------|----------|
+| Counter | `http_requests_total`, `llm_tokens_total`, `llm_cost_usd_total` | Chỉ tăng (reset về 0 khi restart). Dùng `rate()` để ra số/giây |
+| Gauge | `agent_in_flight_requests`, `agent_info` | Lên xuống được: số request đang xử lý tại thời điểm scrape |
+| Histogram | `http_request_duration_seconds`, `agent_question_length_chars` | Sinh ra các series `_bucket{le=...}` (cộng dồn), `_count`, `_sum`; tính percentile bằng `histogram_quantile(0.95, rate(..._bucket[5m]))` |
+
+**2. Nếu dùng `request.url.path` làm label `route`:** mỗi URL lạ mà bot quét (`/wp-admin`, `/.env`, `/a1b2c3`...) sẽ tạo một **time series mới** cho `http_requests_total`, và **14 series mới** cho histogram latency (11 bucket trong `LATENCY_BUCKETS` + bucket `+Inf` + `_count` + `_sum`). Bot gọi hàng nghìn URL ngẫu nhiên là thành hàng chục nghìn series. Prometheus giữ mỗi series trong RAM và index, nên tốn RAM, query chậm, có thể OOM. Đây là **cardinality bùng nổ**, và kẻ tấn công điều khiển được số series. Thử trên v1: gọi 5 URL lạ thì chỉ sinh **một** series:
+
+```text
+http_requests_total{method="GET",route="unmatched",status="404"} 5.0
+```
+
+Dùng route template (`/ask`, `/health`) giữ số series cố định, bằng số route thật cộng 1 (`unmatched`).
+
+**Nhiệm vụ: metric `agent_question_length_chars`.** Đã thêm vào `develop/app.py` một `Histogram` với buckets `(20, 50, 100, 200, 500, 1000, 2000)`, gọi `QUESTION_LENGTH.observe(len(body.question))` đầu hàm `ask()`. Kết quả ở trên: câu hỏi 40 ký tự rơi vào bucket `le="50"`. Không dùng label `length=...` vì độ dài có tới 2000 giá trị khác nhau, sẽ lại thành cardinality cao.
+
+**Vấn đề gặp khi chạy trên Windows:** `run_eval.py` ghi JSON bằng `Path.write_text()` không chỉ định encoding, nên trên Windows bị `UnicodeEncodeError` (cp1252 không có chữ tiếng Việt) và `eval_v1.json` bị ghi dở thành file rỗng. Không sửa script; chạy lại với `PYTHONUTF8=1` (bật UTF-8 mode của Python). Ngoài ra, `curl` trong Git Bash gửi body tiếng Việt bị sai encoding (server trả 400), nên phải gửi bằng `--data-binary @file.json` từ file UTF-8.
+
+---
+
 ## AI log
 
 | Lần | Hỏi AI gì | Nhận được gì | Tự sửa / tự kiểm tra thế nào |
@@ -935,3 +979,4 @@ GET /ask                 → 405 Method Not Allowed
 | 4 | Nhờ Claude Code (Opus 5.5) làm CP4: chạy health check và graceful shutdown trong container Linux, chạy stack 3 instance, `test_stateless.py`, tắt một instance giữa session | Output health/ready, phép thử SIGTERM, phân tích liveness và readiness, các lỗi phát hiện được (event loop bị chặn, 502 lúc khởi động, `turn` lệch 1) | Tự chạy lại `docker compose -p k5-day14-scaling up -d --scale agent=3` và `python test_stateless.py`; đối chiếu `X-Served-By` với IP từng container (`docker inspect`) |
 | 5 | Nhờ Claude Code (Opus 5.5) làm CP5: đọc `check_production_ready.py`, sửa hết TODO trong `06-lab-complete/`, chạy script đầy đủ trong container Linux | Code cho 12 tiêu chí (rate limit bằng Lua script, cost guard theo ngày/tháng, log JSON, Dockerfile multi-stage 273 MB, compose, `railway.toml` + `render.yaml`), kết quả `PASS 12/12`, test tay stack Compose, phân tích `/ready` chậm 4s do DNS | Chạy lại `check_production_ready.py` sau lần sửa cuối (vẫn 12/12, 43/43); tự `docker compose stop redis` để thấy `/ready` 503 rồi về 200; đo `getaddrinfo("redis")` để xác nhận nguyên nhân 4s; kiểm `git diff` không đụng tới script chấm |
 | 6 | Nhờ Claude Code (Opus 5.5) làm CP6: cài Railway CLI, tạo service agent + Redis, đặt biến, deploy `06-lab-complete/`, viết `DEPLOYMENT.md` và Part 3 | URL public, kết quả 4 lệnh tự kiểm (200/200/401/200), phép thử 429 trên cloud, so sánh `railway.toml`/`render.yaml`, mô tả pipeline Cloud Run; phát hiện PowerShell làm key sai do thêm BOM + `\r\n` | Mình tự đăng nhập Railway trên trình duyệt; tự chạy lại 4 lệnh curl; so sánh độ dài và nội dung key trên Railway với key local; kiểm `git check-ignore` để chắc file key không bị commit |
+| 7 | Nhờ Claude Code (Opus 5.5) làm CP7: chạy agent v1/v2, load test 4 mức concurrency và 3 mức `MOCK_SLOW_RATE`, eval v1/v2, sửa `KNOWLEDGE_BASE`, viết job CI, điền `BENCHMARK_REPORT.md` mục 1–3 | 10 file JSON trong `develop/reports/`, metric `agent_question_length_chars`, 2 tài liệu mới cho KB (0 regression), `.github/workflows/eval.yml`, phân tích RPS bão hoà ở c=100 và tail latency; cách vòng qua lỗi encoding cp1252 trên Windows (`PYTHONUTF8=1`) | Đối chiếu từng con số trong `BENCHMARK_REPORT.md` với file JSON; tính lại các tỉ lệ (avg +19%, p99 ×3.4, cost/câu đúng ×11); chạy lại eval cuối thấy `Quality gate ... ✅ PASS` |
