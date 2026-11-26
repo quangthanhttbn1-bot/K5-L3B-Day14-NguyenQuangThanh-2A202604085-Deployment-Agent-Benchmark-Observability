@@ -486,6 +486,215 @@ Lời giải mẫu trong `CODE_LAB.md` (`r.get` → so sánh → `r.incrbyfloat`
 
 ---
 
+## Part 5: Scaling & Reliability
+
+### Exercise 5.1: Health checks
+
+`05-scaling-reliability/develop/app.py` đã có sẵn hai endpoint. Dưới đây là phân tích và kết quả test.
+
+| | `/health`: liveness | `/ready`: readiness |
+|---|---|---|
+| Câu hỏi nó trả lời | Process còn sống không? | Có nên gửi traffic vào instance này không? |
+| Ai gọi | Platform hoặc orchestrator (Docker `HEALTHCHECK`, Railway, K8s `livenessProbe`) | Load balancer hoặc K8s `readinessProbe` |
+| Fail thì sao | Platform **restart** container | **Ngừng gửi request** vào instance đó, không restart |
+| Nên kiểm tra | Chỉ cần process chạy được; có thể kèm thông tin phụ (memory, uptime) | Mọi dependency bắt buộc: Redis, DB, model đã load xong, không đang shutdown |
+| Code | Trả `status: ok/degraded` kèm `uptime_seconds`, `version`, `checks.memory` (psutil) | `_is_ready` là `False` khi đang khởi động hoặc shutdown thì trả 503, ngược lại trả 200 kèm `in_flight_requests` |
+
+**Vì sao `/health` không được kiểm tra Redis** (quan trọng cho Part 6): khi Redis chết, nếu `/health` cũng fail thì platform sẽ restart **mọi** instance liên tục, dù restart không sửa được Redis. Đúng phải là `/health` vẫn trả 200 để process không bị giết, còn `/ready` trả 503 để load balancer tạm ngừng gửi traffic. Khi Redis sống lại, `/ready` tự trả 200 và traffic quay lại mà không cần restart. Bản production (`05-scaling-reliability/production/app.py`) làm đúng như vậy: `/ready` ping Redis, lỗi thì trả 503 `Redis not available`.
+
+Test (chạy app develop trong container Linux `python:3.11-slim`, map ra cổng 8040):
+
+```text
+$ curl -i http://localhost:8040/health
+HTTP/1.1 200 OK
+{"status":"ok","uptime_seconds":9.6,"version":"1.0.0","environment":"development","timestamp":"2026-11-26T08:40:40.293085+00:00","checks":{"memory":{"status":"ok","used_percent":19.1}}}
+
+$ curl -i http://localhost:8040/ready
+HTTP/1.1 200 OK
+{"ready":true,"in_flight_requests":1}        <- 1 là chính request /ready này (middleware đếm cả nó)
+```
+
+**Lỗi thật phát hiện được: event loop bị chặn.** `/ask` khai báo `async def` nhưng bên trong gọi `ask()`, là hàm chạy `time.sleep(3)` blocking. Gửi 3 request `/ask` cùng lúc rồi gọi `/health` ở giây 0.5:
+
+```text
+ask1 done at 3.06s
+ask2 done at 9.10s        <- 3 request bị xếp hàng tuần tự (3 + 3 + 3 s), không chạy song song
+ask3 done at 9.09s
+health during asks: 8.48s <- /health phải chờ 8.5 s
+```
+
+Healthcheck trong `docker-compose.yml` đặt `timeout: 5s`, nên chỉ cần vài request đồng thời là liveness probe timeout, và platform restart một container **đang khoẻ** đúng lúc có tải. Cách sửa: đổi `/ask` thành `def` thường để FastAPI chạy nó trong threadpool, hoặc dùng `await asyncio.sleep()` / client LLM async thật.
+
+### Exercise 5.2: Graceful shutdown
+
+**Cơ chế trong `develop/app.py`:**
+- **Ngừng nhận request mới:** uvicorn bắt SIGTERM, đóng socket listen, nên kết nối mới bị từ chối.
+- **Hoàn thành request đang chạy:** uvicorn chờ các request đang xử lý tối đa `timeout_graceful_shutdown=30` giây. Sau đó lifespan shutdown đặt `_is_ready = False`, nên `/ready` trả 503 và load balancer ngừng gửi traffic. Lifespan còn chờ `_in_flight_requests` về 0, tối đa 30 giây.
+- **Đóng kết nối:** chỗ này dành cho đóng Redis/DB pool. Bản demo chỉ log ra.
+- **Thoát:** process kết thúc với exit code 0.
+- `handle_sigterm()` chỉ log thêm. uvicorn tự cài handler SIGTERM của nó và gọi lại handler cũ ở cuối, nên dòng `Received signal 15` xuất hiện **sau** `Shutdown complete`.
+
+Hàm `shutdown_handler` theo khung đề bài, đúng thứ tự 4 bước:
+
+```python
+import signal, sys
+
+def shutdown_handler(signum, frame):
+    global _is_ready
+    logger.info(f"Received signal {signum}, starting graceful shutdown")
+    _is_ready = False                      # 1. /ready → 503: LB ngừng gửi request mới
+    deadline = time.time() + 30
+    while _in_flight_requests > 0 and time.time() < deadline:
+        time.sleep(0.5)                    # 2. chờ request đang chạy xong (tối đa 30 s)
+    if USE_REDIS:
+        _redis.close()                     # 3. đóng connection
+    logger.info("Shutdown complete")
+    sys.exit(0)                            # 4. thoát
+
+signal.signal(signal.SIGTERM, shutdown_handler)
+```
+
+Nếu chạy bằng uvicorn thì nên để uvicorn xử lý signal, còn bước 1–3 đặt vào nhánh shutdown của `lifespan`, như `develop/app.py` đang làm. Tự `sys.exit()` trong signal handler sẽ cắt ngang vòng đời của uvicorn.
+
+**Test:** Python Windows không gửi được SIGTERM, nên mình chạy trong container Linux. Gửi một request `/ask` mất 3 giây, rồi `docker kill -s TERM` ở giây thứ 1:
+
+```text
+sending SIGTERM at +1s
+new request after SIGTERM:
+  [HTTP 000]  (connection refused/failed: exit 52)     <- không nhận request mới
+long request result:
+{"answer":"Đây là câu trả lời từ AI agent (mock). ..."}  [HTTP 200, 3.04s]   <- request đang chạy vẫn xong
+
+# docker logs:
+INFO:     Shutting down
+INFO:     172.17.0.1:54538 - "POST /ask?question=Long%20task HTTP/1.1" 200 OK
+INFO:     Waiting for application shutdown.
+2026-11-26 08:40:52,843 INFO 🔄 Graceful shutdown initiated...
+2026-11-26 08:40:52,844 INFO ✅ Shutdown complete
+INFO:     Application shutdown complete.
+INFO:     Finished server process [1]
+2026-11-26 08:40:52,844 INFO Received signal 15 — uvicorn will handle graceful shutdown
+
+$ docker inspect ... → state=exited exit=0
+```
+
+**Kết luận:** request đang chạy dở **hoàn thành với 200** dù SIGTERM đến giữa chừng. Request mới bị từ chối, process thoát sạch với mã 0. Nếu bị SIGKILL (`docker kill` mặc định, hoặc khi quá thời gian chờ của platform) thì không bắt được, request bị cắt ngang. Vì vậy thời gian graceful phải ngắn hơn thời gian chờ của platform, ví dụ `docker stop` mặc định là 10 giây.
+
+### Exercise 5.3: Stateless design
+
+`05-scaling-reliability/production/app.py` đã được viết theo kiểu stateless:
+
+- **Anti-pattern:** `conversation_history = {}` trong RAM. Mỗi instance có dict riêng, nên request 2 của user rơi vào instance khác sẽ thấy history trống. Restart hay deploy cũng mất hết. Đây chính là lỗi đã thấy ở Part 4: restart server xoá sạch rate limit và cost.
+- **Cách làm trong bản production:**
+  - Mọi state của session nằm trong Redis, key `session:<session_id>`, lưu bằng `SETEX` với TTL 3600 giây (`save_session`/`load_session`). History giữ tối đa 20 message (`append_to_history`).
+  - Instance chỉ giữ thứ không phải state của người dùng (`INSTANCE_ID`, `START_TIME`), nên **bất kỳ instance nào cũng phục vụ được bất kỳ request nào**.
+  - Client mang theo `session_id` ở mỗi request.
+- **Điểm còn yếu:**
+  - Nếu không kết nối được Redis lúc khởi động, app **lặng lẽ fallback** sang `_memory_store` trong RAM và chỉ `print` một cảnh báo. Khi chạy 3 instance, mỗi instance lại có history riêng, đúng lỗi mà thiết kế này muốn tránh. Production nên fail fast hoặc để `/ready` trả 503 thay vì fallback.
+  - `append_to_history` dùng kiểu đọc rồi ghi lại (`GET` → sửa → `SETEX`). Hai request cùng session đến song song có thể ghi đè nhau và mất message. Dùng `RPUSH` + `LTRIM` trên một Redis list (như gợi ý `r.lrange(f"history:{user_id}", ...)` trong đề) thì atomic hơn.
+  - **Bug nhỏ:** `turn` bị lệch 1. `history` được đọc **sau** khi đã thêm câu hỏi hiện tại, rồi lại cộng thêm 1, nên request đầu tiên của session báo `turn=2` (xem output ở 5.5).
+
+### Exercise 5.4: Load balancing
+
+Chạy từ `05-scaling-reliability/production/` (đã `touch .env.local`):
+
+```bash
+docker compose -p k5-day14-scaling up -d --scale agent=3
+```
+
+> Không dùng `--build` vì Dockerfile này cũng `apt-get` qua HTTP và bị gateway mạng chặn (giống Part 2). Mình build image `k5-day14-scaling-agent` từ một bản sao Dockerfile chỉ đổi nguồn apt sang `https://`; Dockerfile trong repo không bị sửa.
+
+```text
+NAME                       STATUS                    PORTS
+k5-day14-scaling-agent-1   Up (healthy)              8000/tcp     instance-6d82ca  172.20.0.3
+k5-day14-scaling-agent-2   Up (healthy)              8000/tcp     instance-450526  172.20.0.4
+k5-day14-scaling-agent-3   Up (healthy)              8000/tcp     instance-5dcc0a  172.20.0.5
+k5-day14-scaling-nginx-1   Up                        0.0.0.0:8080->80/tcp
+k5-day14-scaling-redis-1   Up (healthy)              6379/tcp
+```
+
+**Nginx phân tán request:** 10 request `POST /chat`, đọc header `X-Served-By` mà `nginx.conf` thêm vào bằng `$upstream_addr`:
+
+```text
+req 1  X-Served-By: 172.20.0.5:8000      req 6  X-Served-By: 172.20.0.3:8000
+req 2  X-Served-By: 172.20.0.4:8000      req 7  X-Served-By: 172.20.0.5:8000
+req 3  X-Served-By: 172.20.0.3:8000      req 8  X-Served-By: 172.20.0.4:8000
+req 4  X-Served-By: 172.20.0.5:8000      req 9  X-Served-By: 172.20.0.3:8000
+req 5  X-Served-By: 172.20.0.4:8000      req 10 X-Served-By: 172.20.0.5:8000
+```
+
+Đây là **round-robin** đều đặn qua 3 instance (4/3/3). `docker compose -p k5-day14-scaling logs agent | grep 'POST /chat'` đếm được agent-1: 4, agent-2: 4, agent-3: 7. Con số này gồm cả 5 request của `test_stateless.py` chạy trước đó.
+
+Docker DNS phân giải tên `agent` ra 3 IP, và `upstream agent_cluster { server agent:8000; }` của Nginx round-robin giữa chúng. Agent không publish port, chỉ Nginx mở cổng 8080 ra ngoài.
+
+**Một instance chết thì traffic chuyển sang instance khác.** Giữa một session, mình chạy `docker stop k5-day14-scaling-agent-2`:
+
+```text
+  HTTP 200 turn=2 served_by=instance-450526      <- agent-2
+  HTTP 200 turn=3 served_by=instance-6d82ca
+  HTTP 200 turn=4 served_by=instance-5dcc0a
+== docker stop agent-2 (instance-450526)
+  HTTP 200 turn=5 served_by=instance-6d82ca
+  HTTP 200 turn=6 served_by=instance-5dcc0a
+  HTTP 200 turn=7 served_by=instance-6d82ca
+  HTTP 200 turn=8 served_by=instance-5dcc0a
+  HTTP 200 turn=9 served_by=instance-6d82ca
+  HTTP 200 turn=10 served_by=instance-5dcc0a
+== history after failover
+  count = 18
+  users = ['turn 1', 'turn 2', ..., 'turn 9']   <- đủ 9 lượt, không mất gì
+```
+
+Cả 6 request sau khi tắt agent-2 đều **200**. Log Nginx có đúng một dòng `upstream timed out ... upstream: "http://172.20.0.4:8000/chat"`: Nginx thử instance đã chết, timeout, rồi nhờ `proxy_next_upstream error timeout http_503` gửi lại sang instance khác. Client không thấy lỗi, chỉ có request đó chậm hơn. Sau đó Nginx đánh dấu 172.20.0.4 là down, nên các request sau chỉ đi vào 2 instance còn sống.
+
+**Lỗi lúc khởi động phát hiện được:** `nginx` chỉ `depends_on: agent` mà không có `condition: service_healthy`. Mình gọi `/health` qua Nginx ngay sau `up`, khi agent chưa listen, nên Nginx nhận `connect() failed (111: Connection refused)` từ cả 3 upstream. Với mặc định `max_fails=1 fail_timeout=10s`, Nginx đánh dấu cả 3 là down, và request tiếp theo nhận **502** `no live upstreams` trong khoảng 10 giây. Lần chạy đầu của `test_stateless.py` fail vì lý do này (HTTP Error 502). Chờ 11 giây rồi chạy lại thì đạt. Cách sửa: `depends_on: agent: condition: service_healthy` cho nginx, hoặc đặt `max_fails`/`fail_timeout` hợp lý hơn.
+
+### Exercise 5.5: Test stateless
+
+```text
+$ python test_stateless.py
+============================================================
+Stateless Scaling Demo
+============================================================
+
+Session ID: 96e00d39-3073-4513-87b5-13ce682d18c0
+
+Request 1: [instance-5dcc0a]
+  Q: What is Docker?
+  A: Container là cách đóng gói app để chạy ở mọi nơi. Build once, run anywhere!...
+Request 2: [instance-5dcc0a]
+  Q: Why do we need containers?
+Request 3: [instance-6d82ca]
+  Q: What is Kubernetes?
+Request 4: [instance-5dcc0a]
+  Q: How does load balancing work?
+Request 5: [instance-450526]
+  Q: What is Redis used for?
+
+------------------------------------------------------------
+Total requests: 5
+Instances used: {'instance-6d82ca', 'instance-5dcc0a', 'instance-450526'}
+✅ All requests served despite different instances!
+
+--- Conversation History ---
+Total messages: 10
+  [user]: What is Docker?...
+  [assistant]: Container là cách đóng gói app để chạy ở mọi nơi. Build once...
+  ... (đủ 5 cặp user/assistant)
+✅ Session history preserved across all instances via Redis!
+```
+
+**Giải thích kết quả:**
+- 5 câu của **cùng một session** được phục vụ bởi **cả 3 instance**. Request 1, 2, 4 vào `5dcc0a`, request 3 vào `6d82ca`, request 5 vào `450526`.
+- Không instance nào giữ history trong RAM. Vậy mà `GET /chat/<id>/history` vẫn trả đủ **10 message** (5 câu hỏi, 5 câu trả lời) theo đúng thứ tự, vì mọi instance cùng đọc và ghi key `session:<id>` trong một Redis chung.
+- Nếu state nằm trong RAM, request 3 (sang `6d82ca`) sẽ thấy history trống, và history cuối sẽ bị chia ra mỗi instance giữ một mảnh.
+- Thứ tự request không hoàn toàn 1-2-3 vì 3 request health check trước đó đã đẩy lệch vị trí round-robin.
+- Script không tự tắt instance nào. Phần "kill instance" đã được mình làm tay ở 5.4: history vẫn đủ 9 lượt sau khi tắt agent-2.
+
+Dọn stack: `docker compose -p k5-day14-scaling down -v`.
+
+---
+
 ## AI log
 
 | Lần | Hỏi AI gì | Nhận được gì | Tự sửa / tự kiểm tra thế nào |
@@ -493,3 +702,4 @@ Lời giải mẫu trong `CODE_LAB.md` (`r.get` → so sánh → `r.incrbyfloat`
 | 1 | Nhờ Claude Code (Opus 5.5) làm CP1: đọc `develop/app.py` và `production/app.py`, chạy hai bản, điền Part 1 | Danh sách anti-pattern có số dòng, output curl thật, bảng so sánh, hai lỗi phát hiện thêm (logging bị nuốt, `.env` không được đọc) | Đối chiếu từng số dòng với `develop/app.py`; tự chạy lại các lệnh curl ở trên; kiểm tra `grep dotenv` chỉ thấy trong `requirements.txt` |
 | 2 | Nhờ Claude Code (Opus 5.5) làm CP2: trả lời Exercise 2.1, build và chạy hai image, chạy stack Compose, vẽ sơ đồ | Câu trả lời 2.1, số đo kích thước image, sơ đồ stack, output test qua Nginx; cách vòng qua lỗi apt do gateway chặn HTTP (build từ bản sao Dockerfile dùng nguồn apt HTTPS) | Đối chiếu số MB với `docker images` và `docker image inspect`; tính lại % chênh lệch; kiểm tra Dockerfile trong repo không bị sửa (`git status`) |
 | 3 | Nhờ Claude Code (Opus 5.5) làm CP3: đọc code Part 4, chạy bản develop và production, viết `check_budget` bằng Redis | Output 401/403/200/422/429 (đã che token), phân tích JWT và rate limiter, bản `check_budget` dùng Lua script atomic, phép thử race condition so với lời giải mẫu | Tự chạy lại vòng lặp 20 request để thấy 429; chạy lại test cost guard với Redis trong Docker; đối chiếu số dòng trong `app.py`, `auth.py`, `rate_limiter.py`, `cost_guard.py` |
+| 4 | Nhờ Claude Code (Opus 5.5) làm CP4: chạy health check và graceful shutdown trong container Linux, chạy stack 3 instance, `test_stateless.py`, tắt một instance giữa session | Output health/ready, phép thử SIGTERM, phân tích liveness và readiness, các lỗi phát hiện được (event loop bị chặn, 502 lúc khởi động, `turn` lệch 1) | Tự chạy lại `docker compose -p k5-day14-scaling up -d --scale agent=3` và `python test_stateless.py`; đối chiếu `X-Served-By` với IP từng container (`docker inspect`) |
