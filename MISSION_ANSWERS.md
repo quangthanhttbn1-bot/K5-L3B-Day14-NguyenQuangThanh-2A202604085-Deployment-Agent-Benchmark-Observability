@@ -695,6 +695,140 @@ Dọn stack: `docker compose -p k5-day14-scaling down -v`.
 
 ---
 
+## Part 6: Final Project
+
+Code nằm trong `06-lab-complete/`, đã sửa hết các `TODO`. `check_production_ready.py` giữ nguyên, không sửa.
+
+### Kết quả `python check_production_ready.py` (chạy đầy đủ, có Docker)
+
+Môi trường chấm: Python trong container Linux `python:3.11-slim` (`os.name` = `posix`, nên gửi được SIGTERM), có Docker CLI nối vào Docker Desktop của máy qua `/var/run/docker.sock`, và mount cả repo để script thấy `.gitignore` ở gốc. Lý do không chạy thẳng trong WSL2: distro Ubuntu chưa bật WSL integration của Docker Desktop (`docker` báo `Exec format error`) và không có `pip`.
+
+```text
+================================================================
+  📋 Checklist Deliverable
+     ✅ Dockerfile (multi-stage, < 500 MB)
+     ✅ docker-compose.yml (agent + redis)
+     ✅ .dockerignore
+     ✅ Health check endpoint (GET /health)
+     ✅ Readiness endpoint (GET /ready)
+     ✅ API Key authentication
+     ✅ Rate limiting
+     ✅ Cost guard
+     ✅ Config từ environment variables
+     ✅ Structured logging
+     ✅ Graceful shutdown
+     ✅ Public URL ready (Railway / Render config)
+----------------------------------------------------------------
+  Result: 12/12 tiêu chí đạt · 43/43 checks passed
+  🎉 PASS 12/12 — PRODUCTION READY! Deploy nào!
+================================================================
+```
+
+Một số dòng chi tiết trong cùng lần chạy:
+
+```text
+✅ Docker: image < 500 MB — 273 MB
+✅ Khi chạy: vượt giới hạn → 429 — 429 sau 5 request thành công (RATE_LIMIT_PER_MINUTE=5)
+✅ Khi chạy: state nằm trong Redis — restart agent vẫn bị 429
+✅ Khi chạy: Redis mất kết nối → /ready 503 (còn /health vẫn 200)
+✅ Khi chạy: hết budget → 402 — 402 ở request thứ 1
+✅ Khi chạy: mọi dòng log của app là JSON hợp lệ — 17 dòng JSON
+✅ Khi chạy: SIGTERM lúc đang có request → request vẫn 200, process tự thoát — exit code 0
+✅ Docker: `docker stop` tắt êm (exit code 0, < 10s) — exit code 0, 0.9s
+```
+
+"402 ở request thứ 1" là đúng: cost guard tính chi phí **chung cho cả agent theo ngày** (`cost:day:YYYY-MM-DD` trong Redis). Các lần chạy trước của script trong cùng Redis đã tiêu khoảng 1e-5 USD, lớn hơn ngân sách test 0.000001 USD, nên request đầu tiên bị chặn luôn.
+
+### Làm gì ở từng file
+
+| File | Nội dung |
+|------|----------|
+| `app/config.py` | `Settings` đọc `PORT`, `ENVIRONMENT`, `LOG_LEVEL`, `AGENT_API_KEY`, `REDIS_URL`, `RATE_LIMIT_PER_MINUTE`, `DAILY_BUDGET_USD`, `MONTHLY_BUDGET_USD` từ env, có giá trị mặc định cho local. Biến số sai định dạng thì quay về mặc định thay vì crash. `AGENT_API_KEY` mặc định rỗng, không có key mặc định nào trong code |
+| `app/auth.py` | `APIKeyHeader(name="X-API-Key", auto_error=False)`, thiếu hoặc sai key → **401** (không phải 403/422). So sánh bằng `secrets.compare_digest`. Server chưa đặt key thì từ chối mọi request (fail closed) |
+| `app/redis_client.py` | `redis.from_url(...)` chỉ tạo pool, không kết nối lúc import, nên app khởi động được khi chưa có Redis. Timeout 1s. `redis_healthy()` ping, lỗi thì `False` |
+| `app/rate_limiter.py` | Sliding window 60s bằng sorted set `rl:<sha256(key)[:16]>`. 4 bước `ZREMRANGEBYSCORE → ZCARD → ZADD → PEXPIRE` gói trong **một Lua script** nên atomic giữa 2 worker. Vượt → **429** kèm `Retry-After` (số giây tới khi request cũ nhất ra khỏi cửa sổ). Không lưu API key dạng rõ trong Redis |
+| `app/cost_guard.py` | `check_budget()` đọc `cost:day:*` và `cost:month:*` bằng một lệnh `MGET`, đạt ngưỡng ngày hoặc tháng → **402**. `record_cost()` tính tiền theo token (~4 ký tự/token vì mock LLM không trả usage) rồi `INCRBYFLOAT` + `EXPIRE` trong một pipeline MULTI/EXEC. Key tự hết hạn sau 2 ngày / 32 ngày |
+| `app/main.py` | `JsonFormatter` tự viết (mỗi dòng 1 JSON: `ts`, `lvl`, `event` + field truyền qua `extra`). Logger `agent` riêng, `propagate=False`. Middleware log mọi request (`method`, `path`, `status`, `ms`, `request_id`). `/health` không đụng Redis, `/ready` → 503 khi Redis chết. `/ask`: `Depends(verify_api_key)` → `check_rate_limit` → `check_budget` → LLM → `record_cost`. Redis lỗi ở bước check → **503** rõ ràng; lỗi lúc ghi cost sau khi LLM đã trả lời thì vẫn trả 200 và ghi log `cost_record_failed`. `lifespan` ghi log `startup`/`shutdown` và đóng Redis |
+| `Dockerfile` | 2 stage `python:3.11-slim`: builder cài vào `/opt/venv`, runtime chỉ copy venv + `app/` + `utils/`. User `agent` (uid 1001). `HEALTHCHECK` gọi `/health` bằng Python (slim không có curl). `CMD ["sh","-c","exec uvicorn ... --port ${PORT:-8000} --workers 2"]`: `exec` làm uvicorn thành PID 1 |
+| `.dockerignore` | `.env`, `.env.*` (giữ `.env.example`), `__pycache__/`, `*.pyc`, `venv/`, `.venv/`, `.git/`, `*.md`, `benchmark-observability/`, script chấm, file deploy |
+| `docker-compose.yml` | `agent` (build `.`, `env_file: .env` với `required: false`, `REDIS_URL=redis://redis:6379/0`, `depends_on: redis: condition: service_healthy`) + `redis:7-alpine` (healthcheck `redis-cli ping`, AOF, volume). Cổng host đổi được bằng `AGENT_HOST_PORT` (mặc định 8000) |
+| `.env.example` | Đủ 8 biến, `AGENT_API_KEY` để trống kèm lệnh tạo key |
+| `railway.toml` | `builder = "DOCKERFILE"`, `healthcheckPath = "/health"`, restart `ON_FAILURE`. `AGENT_API_KEY` và `REDIS_URL` đặt trên Railway |
+| `render.yaml` | `type: web`, `runtime: docker`, `rootDir: 06-lab-complete`, `healthCheckPath: /health`, `AGENT_API_KEY` dùng `generateValue: true`, `REDIS_URL` lấy `fromService` của một service `keyvalue` |
+
+### Test tay stack Compose
+
+Cổng 8000 trên máy đang bị một project khác dùng, nên chạy `AGENT_HOST_PORT=8060 docker compose -p k5-day14-final up -d --build`, với `.env` chứa key ngẫu nhiên và `RATE_LIMIT_PER_MINUTE=3`:
+
+```text
+$ curl -i localhost:8060/health
+HTTP/1.1 200 OK
+{"status":"ok","environment":"production","uptime_seconds":0.9}
+
+$ curl -i localhost:8060/ready
+HTTP/1.1 200 OK
+{"status":"ready"}
+
+$ curl -i -X POST localhost:8060/ask -H 'Content-Type: application/json' -d '{"question":"Hello"}'
+HTTP/1.1 401 Unauthorized
+{"detail":"Missing or invalid API key"}
+# sai key → 401
+
+# 4 request có key đúng (giới hạn 3/phút):
+HTTP/1.1 200 OK   {"question":"What is docker?","answer":"Container là cách đóng gói app ...","usage":{"input_tokens":3,"output_tokens":18,"cost_usd":...}}
+HTTP/1.1 200 OK
+HTTP/1.1 200 OK
+HTTP/1.1 429 Too Many Requests
+retry-after: 60
+{"detail":"Rate limit exceeded: 3 requests / 60s"}
+
+# docker compose stop redis
+health 200
+{"detail":"Not ready: Redis unavailable"} -> ready 503
+{"detail":"Rate limiter unavailable (Redis)"} ask 503
+# docker compose start redis
+{"status":"ready"} -> after redis back: ready 200     <- tự hồi phục, không cần restart agent
+
+# docker compose stop agent
+stop took 1.5s, exit=0
+INFO:     Waiting for application shutdown.
+INFO:     Application shutdown complete.
+```
+
+Log của app (mỗi dòng là một JSON, 2 dòng `startup`/`shutdown` vì có 2 worker):
+
+```text
+{"ts": "2026-11-26T09:07:15.303+00:00", "lvl": "INFO", "logger": "agent", "event": "startup", "environment": "production", "redis_ok": true, "rate_limit_per_minute": 10}
+{"ts": "2026-11-26T09:07:16.565+00:00", "lvl": "INFO", "logger": "agent", "event": "llm_call", "user_id": "u1", "input_tokens": 4, "output_tokens": 19, "cost_usd": 1.2e-05}
+{"ts": "2026-11-26T09:06:16.574+00:00", "lvl": "INFO", "logger": "agent", "event": "request", "method": "POST", "path": "/ask", "status": 429, "ms": 2.0, "request_id": "1f39b65c111c"}
+{"ts": "2026-11-26T09:07:37.993+00:00", "lvl": "INFO", "logger": "agent", "event": "shutdown", "reason": "SIGTERM / server stop, in-flight requests drained"}
+```
+
+Input sai (có key đúng): mã lỗi rõ ràng, body JSON, không lộ stack trace:
+
+```text
+{"question":""}          → 422 string_too_short
+{"q":"hi"}               → 422 missing "question"
+{"question":             → 422 json_invalid
+question 2001 ký tự      → 422 (max_length=2000)
+GET /ask                 → 405 Method Not Allowed
+```
+
+### Câu hỏi "Cần hiểu" của CP5
+
+- **Vì sao `/health` trả 200 khi Redis chết còn `/ready` trả 503:** `/health` là liveness, fail thì platform **restart** container. Redis chết mà `/health` fail thì mọi instance bị restart liên tục, trong khi restart không làm Redis sống lại. `/ready` là readiness, fail thì load balancer chỉ **ngừng gửi traffic** vào instance đó. Ở test trên, Redis lên lại thì `/ready` tự về 200, agent không phải restart.
+- **Vì sao rate limit phải nằm trong Redis:** Dockerfile chạy 2 worker, mỗi worker là một process riêng. Đếm bằng dict trong RAM thì mỗi worker có bộ đếm riêng (giới hạn thực tế thành 2×), và restart là mất hết. Script kiểm đúng điều này: sau restart vẫn bị 429.
+- **Vì sao dùng Lua script:** `ZCARD` rồi `ZADD` bằng hai lệnh riêng thì 2 worker có thể cùng đọc thấy "còn 1 chỗ" rồi cùng cho qua. Lua chạy atomic trong Redis.
+- **Graceful shutdown:** uvicorn đã xử lý SIGTERM sẵn (ngừng nhận kết nối mới, chờ request đang chạy xong, chạy phần sau `yield` của lifespan). Vì vậy mình **không** tự đăng ký signal handler, tránh đè mất handler của uvicorn. Trong Docker, `exec` trong CMD làm uvicorn thành PID 1, nên nhận được SIGTERM khi `docker stop` (exit 0 sau 0.9s, thay vì 137 do bị SIGKILL sau 10s).
+
+### Vấn đề gặp và cách xử lý
+
+- **`/ready` mất ~4s mới trả 503 khi `docker compose stop redis`.** Lúc đầu nghĩ do redis-py retry, nhưng đo thì không có retry mặc định (ping tới IP chết mất đúng 1.0s). Đo tiếp trong container: `socket.getaddrinfo("redis")` mất **4.0s** rồi mới báo `gaierror`. Khi container redis dừng, tên `redis` không còn trong DNS nội bộ của Docker nên bị forward lên DNS ngoài. `socket_connect_timeout` không tính phần DNS. `/ready` vẫn trả đúng 503 (trong script chấm dùng `127.0.0.1`, không qua DNS). Mình giảm `socket_timeout` xuống 1s và bỏ `health_check_interval` để không cộng thêm thời gian chờ.
+- **Cổng 8000 bị một project khác chiếm** → thêm `AGENT_HOST_PORT` vào compose, mặc định vẫn 8000.
+- **Chạy script trên Python Windows bị `UnicodeEncodeError`** (console cp1252 không in được emoji) → đặt `PYTHONIOENCODING=utf-8`. Bản Windows chỉ dùng cho `--static-only`, vì không gửi được SIGTERM.
+
+---
+
 ## AI log
 
 | Lần | Hỏi AI gì | Nhận được gì | Tự sửa / tự kiểm tra thế nào |
@@ -703,3 +837,4 @@ Dọn stack: `docker compose -p k5-day14-scaling down -v`.
 | 2 | Nhờ Claude Code (Opus 5.5) làm CP2: trả lời Exercise 2.1, build và chạy hai image, chạy stack Compose, vẽ sơ đồ | Câu trả lời 2.1, số đo kích thước image, sơ đồ stack, output test qua Nginx; cách vòng qua lỗi apt do gateway chặn HTTP (build từ bản sao Dockerfile dùng nguồn apt HTTPS) | Đối chiếu số MB với `docker images` và `docker image inspect`; tính lại % chênh lệch; kiểm tra Dockerfile trong repo không bị sửa (`git status`) |
 | 3 | Nhờ Claude Code (Opus 5.5) làm CP3: đọc code Part 4, chạy bản develop và production, viết `check_budget` bằng Redis | Output 401/403/200/422/429 (đã che token), phân tích JWT và rate limiter, bản `check_budget` dùng Lua script atomic, phép thử race condition so với lời giải mẫu | Tự chạy lại vòng lặp 20 request để thấy 429; chạy lại test cost guard với Redis trong Docker; đối chiếu số dòng trong `app.py`, `auth.py`, `rate_limiter.py`, `cost_guard.py` |
 | 4 | Nhờ Claude Code (Opus 5.5) làm CP4: chạy health check và graceful shutdown trong container Linux, chạy stack 3 instance, `test_stateless.py`, tắt một instance giữa session | Output health/ready, phép thử SIGTERM, phân tích liveness và readiness, các lỗi phát hiện được (event loop bị chặn, 502 lúc khởi động, `turn` lệch 1) | Tự chạy lại `docker compose -p k5-day14-scaling up -d --scale agent=3` và `python test_stateless.py`; đối chiếu `X-Served-By` với IP từng container (`docker inspect`) |
+| 5 | Nhờ Claude Code (Opus 5.5) làm CP5: đọc `check_production_ready.py`, sửa hết TODO trong `06-lab-complete/`, chạy script đầy đủ trong container Linux | Code cho 12 tiêu chí (rate limit bằng Lua script, cost guard theo ngày/tháng, log JSON, Dockerfile multi-stage 273 MB, compose, `railway.toml` + `render.yaml`), kết quả `PASS 12/12`, test tay stack Compose, phân tích `/ready` chậm 4s do DNS | Chạy lại `check_production_ready.py` sau lần sửa cuối (vẫn 12/12, 43/43); tự `docker compose stop redis` để thấy `/ready` 503 rồi về 200; đo `getaddrinfo("redis")` để xác nhận nguyên nhân 4s; kiểm `git diff` không đụng tới script chấm |
