@@ -256,7 +256,64 @@ Dọn stack sau khi test: `docker compose -p k5-day14-docker down -v`.
 
 ## Part 3: Cloud Deployment
 
-_(Làm sau Part 6 theo lịch K5 — CP6.)_
+Theo lịch K5 (CP6), mình deploy luôn agent Part 6 trong `06-lab-complete/`, không deploy app mẫu trong `03-cloud-deployment/`. Chi tiết xem [DEPLOYMENT.md](DEPLOYMENT.md).
+
+### Exercise 3.1: Railway deployment
+
+- **URL:** https://agent-production-fceb976e.up.railway.app
+- **Platform:** Railway, project `powerful-harmony`, gồm service `agent` (Docker, build từ `06-lab-complete/`) và service `Redis` (database template của Railway).
+
+Các bước đã làm (trong `06-lab-complete/`):
+
+```bash
+npm i -g @railway/cli          # railway 5.75.0
+railway login
+railway link --project <id>    # gói Free không cho tạo thêm project nên dùng project trống có sẵn
+railway add --service agent
+railway add --database redis
+railway variable set AGENT_API_KEY --stdin --service agent       # key ngẫu nhiên, không in ra màn hình
+railway variable set 'REDIS_URL=${{Redis.REDIS_URL}}' --service agent
+railway variable set ENVIRONMENT=production --service agent
+railway up . --path-as-root --service agent --ci                 # build Dockerfile → "Deploy complete"
+railway domain --service agent
+```
+
+Tự kiểm CP6 (`BASE` = URL ở trên):
+
+```text
+GET  /health               → 200
+GET  /ready                → 200     (Redis trên Railway kết nối được)
+POST /ask  (không có key)  → 401
+POST /ask  (key đúng)      → 200
+```
+
+Thêm: gửi liên tục bằng cùng key thì sau 10 request/phút trả `429` kèm `retry-after: 44`. `check_production_ready.py --public-url <URL>` báo `✅ Public URL: GET .../health → 200`.
+
+**Vấn đề gặp khi deploy:**
+- `railway init` báo *"Free plan resource provision limit exceeded"*: tài khoản Free đã có 2 project, trong đó một project trống. Mình dùng `railway link` vào project trống đó thay vì tạo mới, và không động vào project của bài khác.
+- Đặt key bằng cách pipe từ PowerShell (`$key | railway variable set ... --stdin`) làm key trên server dài 46 ký tự thay vì 43, vì PowerShell 5.1 thêm BOM và `\r\n` khi pipe vào lệnh ngoài. Nếu không để ý, mọi request có key đúng sẽ bị 401. Mình đặt lại bằng `printf '%s' "$K" | railway variable set ... --stdin` trong Bash, rồi so sánh để chắc key trên server trùng đúng với key local.
+- Railway CLI cảnh báo Config as Code (`railway.toml`) đã deprecated: file vẫn chạy tới 2026-12-01, sau đó nên chuyển sang `.railway/railway.ts` (`railway config migrate`). Bài vẫn giữ `railway.toml` vì script chấm tiêu chí 12 đọc file này.
+
+### Exercise 3.2: So sánh `railway.toml` với `render.yaml`
+
+Mình chỉ deploy lên Railway. Dưới đây là so sánh hai file đã viết trong `06-lab-complete/`:
+
+| | `railway.toml` | `render.yaml` |
+|---|---|---|
+| Định dạng, phạm vi | TOML, cấu hình **một service**: cách build và cách deploy | YAML Blueprint, mô tả **cả hạ tầng**: nhiều service (web + Key Value) trong một file |
+| Build | `builder = "DOCKERFILE"`, `dockerfilePath` | `runtime: docker`, `dockerfilePath`, thêm `rootDir: 06-lab-complete` vì Render đọc Blueprint từ gốc repo |
+| Health check | `healthcheckPath = "/health"`, `healthcheckTimeout` | `healthCheckPath: /health` |
+| Restart | `restartPolicyType = "ON_FAILURE"`, `restartPolicyMaxRetries` | Render tự restart, không cấu hình trong file |
+| Redis | **Không có trong file**: tạo bằng `railway add --database redis`, rồi đặt `REDIS_URL=${{Redis.REDIS_URL}}` trên dashboard/CLI | **Khai báo ngay trong file**: service `type: keyvalue`, agent lấy `REDIS_URL` qua `fromService ... property: connectionString` |
+| Secret | Không có trong file: đặt bằng `railway variable set` | Trong file nhưng không có giá trị: `AGENT_API_KEY` dùng `generateValue: true` (Render tự sinh) |
+| Biến thường | Đặt trên platform | Ghi trong `envVars` (`ENVIRONMENT`, `RATE_LIMIT_PER_MINUTE`, budget...) |
+| Cách deploy | `railway up` upload thẳng thư mục local, không cần GitHub | Push lên GitHub → New Blueprint → Render đọc `render.yaml` và tự deploy lại khi push |
+
+**Vì sao khác nhau:** `railway.toml` chỉ là config build/deploy của từng service; phần hạ tầng (database, biến, liên kết giữa các service) quản lý trên project của Railway. `render.yaml` theo kiểu Infrastructure as Code: chỉ cần một file trong repo là dựng lại được toàn bộ stack (web + Redis + biến), dễ tái tạo hơn nhưng phải có repo GitHub. Cả hai đều dùng `/health` (liveness) cho health check của platform, không dùng `/ready`, để Redis chết thì platform không restart agent liên tục.
+
+### Exercise 3.3: Pipeline Cloud Run (đọc `03-cloud-deployment/production-cloud-run/`)
+
+`cloudbuild.yaml` chạy tự động khi push lên `main`, gồm 4 bước nối tiếp nhau qua `waitFor`: **(1) test**: cài `requirements.txt` + pytest trong `python:3.11-slim` rồi chạy `pytest tests/`, fail thì dừng pipeline; **(2) build** Docker image, gắn 2 tag `:$COMMIT_SHA` và `:latest`, dùng `--cache-from :latest` để tận dụng layer cache; **(3) push** cả hai tag lên Container Registry `gcr.io/$PROJECT_ID/ai-agent`; **(4) deploy** bằng `gcloud run deploy` image theo **commit SHA** (biết chính xác bản nào đang chạy, rollback được) ở `asia-southeast1`, với min 1 / max 10 instance, 512Mi, 1 CPU, timeout 60s, và secret lấy từ Secret Manager (`--set-secrets`), không hardcode. `service.yaml` là cách khai báo cùng service đó theo kiểu IaC (Knative): mỗi instance tối đa 80 request đồng thời, `livenessProbe` gọi `/health`, `startupProbe` gọi `/ready`, `AGENT_API_KEY` và `OPENAI_API_KEY` lấy qua `secretKeyRef`.
 
 ---
 
@@ -838,3 +895,4 @@ GET /ask                 → 405 Method Not Allowed
 | 3 | Nhờ Claude Code (Opus 5.5) làm CP3: đọc code Part 4, chạy bản develop và production, viết `check_budget` bằng Redis | Output 401/403/200/422/429 (đã che token), phân tích JWT và rate limiter, bản `check_budget` dùng Lua script atomic, phép thử race condition so với lời giải mẫu | Tự chạy lại vòng lặp 20 request để thấy 429; chạy lại test cost guard với Redis trong Docker; đối chiếu số dòng trong `app.py`, `auth.py`, `rate_limiter.py`, `cost_guard.py` |
 | 4 | Nhờ Claude Code (Opus 5.5) làm CP4: chạy health check và graceful shutdown trong container Linux, chạy stack 3 instance, `test_stateless.py`, tắt một instance giữa session | Output health/ready, phép thử SIGTERM, phân tích liveness và readiness, các lỗi phát hiện được (event loop bị chặn, 502 lúc khởi động, `turn` lệch 1) | Tự chạy lại `docker compose -p k5-day14-scaling up -d --scale agent=3` và `python test_stateless.py`; đối chiếu `X-Served-By` với IP từng container (`docker inspect`) |
 | 5 | Nhờ Claude Code (Opus 5.5) làm CP5: đọc `check_production_ready.py`, sửa hết TODO trong `06-lab-complete/`, chạy script đầy đủ trong container Linux | Code cho 12 tiêu chí (rate limit bằng Lua script, cost guard theo ngày/tháng, log JSON, Dockerfile multi-stage 273 MB, compose, `railway.toml` + `render.yaml`), kết quả `PASS 12/12`, test tay stack Compose, phân tích `/ready` chậm 4s do DNS | Chạy lại `check_production_ready.py` sau lần sửa cuối (vẫn 12/12, 43/43); tự `docker compose stop redis` để thấy `/ready` 503 rồi về 200; đo `getaddrinfo("redis")` để xác nhận nguyên nhân 4s; kiểm `git diff` không đụng tới script chấm |
+| 6 | Nhờ Claude Code (Opus 5.5) làm CP6: cài Railway CLI, tạo service agent + Redis, đặt biến, deploy `06-lab-complete/`, viết `DEPLOYMENT.md` và Part 3 | URL public, kết quả 4 lệnh tự kiểm (200/200/401/200), phép thử 429 trên cloud, so sánh `railway.toml`/`render.yaml`, mô tả pipeline Cloud Run; phát hiện PowerShell làm key sai do thêm BOM + `\r\n` | Mình tự đăng nhập Railway trên trình duyệt; tự chạy lại 4 lệnh curl; so sánh độ dài và nội dung key trên Railway với key local; kiểm `git check-ignore` để chắc file key không bị commit |
