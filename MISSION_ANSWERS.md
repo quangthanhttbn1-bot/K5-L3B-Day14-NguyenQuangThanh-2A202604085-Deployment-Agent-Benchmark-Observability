@@ -294,9 +294,25 @@ Thêm: gửi liên tục bằng cùng key thì sau 10 request/phút trả `429` 
 - Đặt key bằng cách pipe từ PowerShell (`$key | railway variable set ... --stdin`) làm key trên server dài 46 ký tự thay vì 43, vì PowerShell 5.1 thêm BOM và `\r\n` khi pipe vào lệnh ngoài. Nếu không để ý, mọi request có key đúng sẽ bị 401. Mình đặt lại bằng `printf '%s' "$K" | railway variable set ... --stdin` trong Bash, rồi so sánh để chắc key trên server trùng đúng với key local.
 - Railway CLI cảnh báo Config as Code (`railway.toml`) đã deprecated: file vẫn chạy tới 2026-12-01, sau đó nên chuyển sang `.railway/railway.ts` (`railway config migrate`). Bài vẫn giữ `railway.toml` vì script chấm tiêu chí 12 đọc file này.
 
-### Exercise 3.2: So sánh `railway.toml` với `render.yaml`
+### Exercise 3.2: Render deployment và so sánh `railway.toml` với `render.yaml`
 
-Mình chỉ deploy lên Railway. Dưới đây là so sánh hai file đã viết trong `06-lab-complete/`:
+Agent được deploy thêm lên Render (nền tảng thứ hai), dùng đúng `06-lab-complete/render.yaml`.
+
+- **URL:** https://production-ai-agent-2tu5.onrender.com
+- **Cách làm:** push repo lên GitHub → Render Dashboard → **New → Blueprint** → chọn repo, đặt **Blueprint Path** là `06-lab-complete/render.yaml` (mặc định Render tìm `render.yaml` ở gốc repo) → Deploy Blueprint. Render tạo 2 service ở Oregon: `production-ai-agent` (Docker, Free) và `agent-redis` (Key Value / Valkey 8, Free). `AGENT_API_KEY` do Render tự sinh (`generateValue: true`), `REDIS_URL` tự nối qua `fromService`. Không phải đặt biến nào bằng tay.
+
+Tự kiểm CP6 trên Render (`cp6_selfcheck.ps1 -Base <URL>`, key nhập ẩn):
+
+```text
+GET  /health               → 200
+GET  /ready                → 200     (Key Value của Render kết nối được qua mạng private)
+POST /ask  (không có key)  → 401     (sai key cũng 401)
+POST /ask  (key đúng)      → 200
+```
+
+Khác biệt khi chạy thật: instance Free của Render **tự tắt sau ~15 phút không có request**, lần gọi đầu sau đó chậm 50 giây hoặc hơn (cold start). Railway thì service chạy liên tục, tính tiền theo mức dùng, trừ vào credit trial.
+
+So sánh hai file đã viết trong `06-lab-complete/`:
 
 | | `railway.toml` | `render.yaml` |
 |---|---|---|

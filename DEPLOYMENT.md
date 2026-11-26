@@ -80,3 +80,43 @@ $ python check_production_ready.py --static-only --public-url https://agent-prod
 - [Deployment dashboard](screenshots/dashboard.png)
 - [Service running](screenshots/running.png)
 - [Test results](screenshots/test.png)
+
+---
+
+# Nền tảng thứ hai: Render
+
+## Public URL
+https://production-ai-agent-2tu5.onrender.com
+
+## Platform
+Render Blueprint, đọc từ `06-lab-complete/render.yaml` (Blueprint Path đặt tay vì file không nằm ở gốc repo), branch `main`, region Oregon:
+
+| Service | Loại | Vai trò |
+|---------|------|---------|
+| `production-ai-agent` | Web service, Docker, Free (`rootDir: 06-lab-complete`) | Agent Part 6, `healthCheckPath: /health` |
+| `agent-redis` | Key Value (Valkey 8), Free, `ipAllowList: []` (chỉ mạng private) | Rate limit + cost guard |
+
+## Tự kiểm CP6
+```powershell
+powershell -ExecutionPolicy Bypass -File .\cp6_selfcheck.ps1 -Base https://production-ai-agent-2tu5.onrender.com
+```
+```text
+1) GET  /health                  -> mong doi 200 : 200
+2) GET  /ready                   -> mong doi 200 : 200
+3) POST /ask  (khong co key)     -> mong doi 401 : 401
+4) POST /ask  (X-API-Key dung)   -> mong doi 200 : 200
+```
+
+Instance Free tự tắt khi không có request; lần gọi đầu sau đó có thể mất 50 giây hoặc hơn.
+
+## Environment Variables Set
+Tất cả khai báo trong `render.yaml`, không có secret nào ghi giá trị:
+- `AGENT_API_KEY`: `generateValue: true` (Render tự sinh, xem ở tab Environment)
+- `REDIS_URL`: `fromService` → `agent-redis`, `property: connectionString`
+- `ENVIRONMENT=production`, `RATE_LIMIT_PER_MINUTE=10`, `DAILY_BUDGET_USD=1.0`, `MONTHLY_BUDGET_USD=10.0`
+- `PORT`: Render tự cấp
+
+## Screenshots
+- [Render dashboard](screenshots/render-dashboard.png)
+- [Service live](screenshots/render-running.png)
+- [Test results](screenshots/render-test.png)
