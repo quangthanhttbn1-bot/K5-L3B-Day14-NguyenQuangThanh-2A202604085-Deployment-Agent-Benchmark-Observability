@@ -329,7 +329,30 @@ So sánh hai file đã viết trong `06-lab-complete/`:
 
 ### Exercise 3.3: Pipeline Cloud Run (đọc `03-cloud-deployment/production-cloud-run/`)
 
-`cloudbuild.yaml` chạy tự động khi push lên `main`, gồm 4 bước nối tiếp nhau qua `waitFor`: **(1) test**: cài `requirements.txt` + pytest trong `python:3.11-slim` rồi chạy `pytest tests/`, fail thì dừng pipeline; **(2) build** Docker image, gắn 2 tag `:$COMMIT_SHA` và `:latest`, dùng `--cache-from :latest` để tận dụng layer cache; **(3) push** cả hai tag lên Container Registry `gcr.io/$PROJECT_ID/ai-agent`; **(4) deploy** bằng `gcloud run deploy` image theo **commit SHA** (biết chính xác bản nào đang chạy, rollback được) ở `asia-southeast1`, với min 1 / max 10 instance, 512Mi, 1 CPU, timeout 60s, và secret lấy từ Secret Manager (`--set-secrets`), không hardcode. `service.yaml` là cách khai báo cùng service đó theo kiểu IaC (Knative): mỗi instance tối đa 80 request đồng thời, `livenessProbe` gọi `/health`, `startupProbe` gọi `/ready`, `AGENT_API_KEY` và `OPENAI_API_KEY` lấy qua `secretKeyRef`.
+Không deploy (không cần tài khoản GCP), chỉ đọc `cloudbuild.yaml` và `service.yaml`.
+
+```text
+git push main ──► Cloud Build trigger
+                    │
+   (1) test ──► (2) build ──► (3) push ──► (4) deploy ──► Cloud Run service "ai-agent"
+   pytest        docker build   gcr.io/...    gcloud run       (cấu hình như service.yaml:
+   fail = dừng   tag SHA+latest  ai-agent      deploy :SHA       probe, scale, secret)
+```
+
+**Pipeline CI/CD đi qua các bước sau** (các bước nối nhau bằng `waitFor`, bước trước fail thì bước sau không chạy):
+
+1. **Test:** trong container `python:3.11-slim`, cài `requirements.txt` + `pytest` rồi chạy `pytest tests/ -v`. Test fail thì pipeline dừng, code lỗi không bao giờ được build thành image.
+2. **Build:** `docker build` image, gắn 2 tag: `ai-agent:$COMMIT_SHA` (định danh đúng commit) và `ai-agent:latest`. Có `--cache-from ...:latest` để dùng lại layer của bản trước, build nhanh hơn.
+3. **Push:** `docker push --all-tags` cả 2 tag lên registry `gcr.io/$PROJECT_ID/ai-agent`.
+4. **Deploy:** `gcloud run deploy ai-agent --image=...:$COMMIT_SHA` ở `asia-southeast1`, public (`--allow-unauthenticated`), 1–10 instance (min 1 để tránh cold start), 512Mi / 1 CPU, timeout 60s. Secret lấy từ Secret Manager (`--set-secrets=OPENAI_API_KEY=openai-key:latest`), không nằm trong code hay trong file. Deploy theo SHA nên biết chính xác bản nào đang chạy, và rollback bằng cách chuyển traffic về revision cũ.
+5. **`service.yaml`** mô tả cùng service đó dạng khai báo (Knative, `gcloud run services replace`): tối đa 80 request đồng thời mỗi instance (`containerConcurrency`), `livenessProbe` gọi `/health` (fail thì restart), `startupProbe` gọi `/ready` (revision mới chưa sẵn sàng thì chưa nhận traffic, bản cũ vẫn phục vụ), `AGENT_API_KEY` và `OPENAI_API_KEY` đọc từ `secretKeyRef`.
+
+**Nhận xét khi đọc kỹ** (những chỗ sẽ gặp nếu chạy thật):
+- Thư mục `production-cloud-run/` chỉ có 2 file YAML, **không có** `Dockerfile`, `requirements.txt` hay `tests/`. Chạy `gcloud builds submit` ở đây thì bước 1 fail ngay; phải đặt `cloudbuild.yaml` ở gốc của app (ví dụ cạnh `06-lab-complete/app/`).
+- `--cache-from` không tự pull image về: Cloud Build bắt đầu với máy trống, nên cần thêm một bước `docker pull ...:latest || exit 0` trước bước build thì cache mới có tác dụng.
+- Có 2 nguồn cấu hình dễ lệch nhau: `gcloud run deploy` trong pipeline chỉ gắn secret `OPENAI_API_KEY`, còn `service.yaml` gắn cả `AGENT_API_KEY`. Nên chọn một: hoặc pipeline deploy bằng `gcloud run services replace service.yaml` (đã thay image thành `:$COMMIT_SHA`), hoặc thêm `AGENT_API_KEY=agent-api-key:latest` vào `--set-secrets`.
+- `gcr.io` là Container Registry, Google đã ngừng dịch vụ này. Dùng thật thì đổi sang Artifact Registry (`asia-southeast1-docker.pkg.dev/$PROJECT_ID/<repo>/ai-agent`).
+- So với Railway/Render ở trên: theo cách mình dùng, hai nền tảng đó build và deploy ngay khi có code mới, **không có bước test** chặn trước (muốn có thì phải nối thêm CI bên ngoài, ví dụ GitHub Actions). Cloud Build cho mình tự định nghĩa từng bước, nên thêm được quality gate (ví dụ `run_eval.py` của Part 7) vào trước bước deploy.
 
 ---
 
